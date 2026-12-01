@@ -14,6 +14,8 @@ import httpx
 from dotenv import load_dotenv
 from playwright.async_api import async_playwright
 
+from utils.browser_checkin import browser_check_in
+from utils.checkin_protocol import parse_user_info, valid_quota
 from utils.config import AccountConfig, AppConfig, load_accounts_config
 from utils.notify import notify
 
@@ -51,18 +53,23 @@ def generate_balance_hash(balances):
 
 
 def parse_cookies(cookies_data):
-	"""解析 cookies 数据"""
+	"""Parse usable legacy cookies without mutating account configuration."""
 	if isinstance(cookies_data, dict):
-		return cookies_data
-
-	if isinstance(cookies_data, str):
-		cookies_dict = {}
-		for cookie in cookies_data.split(';'):
-			if '=' in cookie:
-				key, value = cookie.strip().split('=', 1)
-				cookies_dict[key] = value
-		return cookies_dict
-	return {}
+		if not all(
+			isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip() for k, v in cookies_data.items()
+		):
+			return {}
+		return dict(cookies_data)
+	if not isinstance(cookies_data, str):
+		return {}
+	cookies = {}
+	for item in cookies_data.split(';'):
+		if '=' not in item:
+			continue
+		name, value = item.strip().split('=', 1)
+		if name.strip() and value.strip():
+			cookies[name.strip()] = value.strip()
+	return cookies
 
 
 async def get_waf_cookies_with_playwright(account_name: str, login_url: str, required_cookies: list[str]):
@@ -130,25 +137,17 @@ async def get_waf_cookies_with_playwright(account_name: str, login_url: str, req
 
 
 def get_user_info(client, headers, user_info_url: str):
-	"""获取用户信息"""
+	"""Return validated balances; missing data must not become a zero balance."""
 	try:
 		response = client.get(user_info_url, headers=headers, timeout=30)
-
-		if response.status_code == 200:
-			data = response.json()
-			if data.get('success'):
-				user_data = data.get('data', {})
-				quota = round(user_data.get('quota', 0) / 500000, 2)
-				used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
-				return {
-					'success': True,
-					'quota': quota,
-					'used_quota': used_quota,
-					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
-				}
-		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}'}
-	except Exception as e:
-		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
+		if response.status_code != 200:
+			return {'success': False, 'error': f'User information HTTP {response.status_code}'}
+		info = parse_user_info(response.json())
+		if info.get('success') is True:
+			info['display'] = f':money: Current balance: ${info["quota"]}, Used: ${info["used_quota"]}'
+		return info
+	except Exception as error:
+		return {'success': False, 'error': f'User information failed ({type(error).__name__})'}
 
 
 async def prepare_cookies(account_name: str, provider_config, user_cookies: dict) -> dict | None:
@@ -164,58 +163,53 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	else:
 		print(f'[INFO] {account_name}: Bypass WAF not required, using user cookies directly')
 
-	return {**waf_cookies, **user_cookies}
+	return {**user_cookies, **waf_cookies}
 
 
 def execute_check_in(client, account_name: str, provider_config, headers: dict):
-	"""执行签到请求"""
-	print(f'[NETWORK] {account_name}: Executing check-in')
-
-	checkin_headers = headers.copy()
-	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
-
-	sign_in_url = f'{provider_config.domain}{provider_config.sign_in_path}'
-	response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
-
-	print(f'[RESPONSE] {account_name}: Response status code {response.status_code}')
-
-	if response.status_code == 200:
-		try:
-			result = response.json()
-			if result.get('ret') == 1 or result.get('code') == 0 or result.get('success'):
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
-				return True
-			else:
-				error_msg = result.get('msg', result.get('message', 'Unknown error'))
-				# 检查是否是"已经签到过"的情况，这种情况也算成功
-				already_checked_keywords = ['已经签到', '已签到', '重复签到', 'already checked', 'already signed']
-				if any(keyword in error_msg.lower() for keyword in already_checked_keywords):
-					print(f'[SUCCESS] {account_name}: Already checked in today')
-					return True
-				print(f'[FAILED] {account_name}: Check-in failed - {error_msg}')
-				return False
-		except json.JSONDecodeError:
-			# 如果不是 JSON 响应，检查是否包含成功标识
-			if 'success' in response.text.lower():
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
-				return True
-			else:
-				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
-				return False
-	else:
-		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
+	"""Validate legacy JSON protocols, never HTML success keywords."""
+	sign_in_headers = {**headers, 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'}
+	try:
+		response = client.post(
+			provider_config.domain + provider_config.sign_in_path, headers=sign_in_headers, timeout=30
+		)
+		if response.status_code != 200:
+			print(f'[FAILED] {account_name}: Check-in HTTP {response.status_code}')
+			return False
+		result = response.json()
+	except Exception as error:
+		print(f'[FAILED] {account_name}: Check-in failed ({type(error).__name__})')
 		return False
+	if not isinstance(result, dict):
+		return False
+	if 'success' in result and not isinstance(result['success'], bool):
+		return False
+	message = result.get('message', result.get('msg', ''))
+	if not isinstance(message, str):
+		return False
+	if result.get('success') is True:
+		return True
+	already_messages = {
+		'already checked in today',
+		'already signed in today',
+		'already checked in',
+		'already signed in',
+		'已经签到',
+		'今日已签到',
+		'已签到',
+		'重复签到',
+	}
+	if message.strip().lower().rstrip(' .!。！') in already_messages:
+		return True
+	if result.get('success') is False:
+		return False
+	return (type(result.get('code')) in (int, float) and result['code'] == 0) or (
+		type(result.get('ret')) in (int, float) and result['ret'] == 1
+	)
 
 
 def format_check_in_notification(detail: dict) -> str:
-	"""格式化签到通知消息
-
-	Args:
-		detail: 包含签到详情的字典
-
-	Returns:
-		格式化后的通知消息
-	"""
+	"""Keep receipt-confirmed rewards separate from balance changes."""
 	lines = [
 		f'[CHECK-IN] {detail["name"]}',
 		'  ━━━━━━━━━━━━━━━━━━━━',
@@ -223,36 +217,19 @@ def format_check_in_notification(detail: dict) -> str:
 		f'     💵 余额: ${detail["before_quota"]:.2f}  |  📊 累计消耗: ${detail["before_used"]:.2f}',
 		'  📍 签到后',
 		f'     💵 余额: ${detail["after_quota"]:.2f}  |  📊 累计消耗: ${detail["after_used"]:.2f}',
+		'  ━━━━━━━━━━━━━━━━━━━━',
 	]
-
-	# 判断是否有变化
-	has_reward = detail['check_in_reward'] != 0
-	has_usage = detail['usage_increase'] != 0
-
-	if has_reward or has_usage:
-		lines.append('  ━━━━━━━━━━━━━━━━━━━━')
-
-		# 已签到但期间有使用
-		if not has_reward and has_usage:
-			lines.append('  ℹ️  今日已签到（期间有使用）')
-
-		# 签到获得
-		if has_reward:
-			lines.append(f'  🎁 签到获得: +${detail["check_in_reward"]:.2f}')
-
-		# 期间消耗
-		if has_usage:
-			lines.append(f'  📉 期间消耗: ${detail["usage_increase"]:.2f}')
-
-		# 余额变化
-		if detail['balance_change'] != 0:
-			change_symbol = '+' if detail['balance_change'] > 0 else ''
-			change_emoji = '📈' if detail['balance_change'] > 0 else '📉'
-			lines.append(f'  {change_emoji} 余额变化: {change_symbol}${detail["balance_change"]:.2f}')
+	if detail.get('checkin_status') == 'already_checked_in':
+		lines.append('  ℹ️  今日签到已确认，本轮不计新增奖励')
+	elif detail['check_in_reward'] > 0:
+		lines.append(f'  🎁 签到获得: +${detail["check_in_reward"]:.2f}')
 	else:
-		# 无任何变化
-		lines.extend(['  ━━━━━━━━━━━━━━━━━━━━', '  ℹ️  今日已签到，无变化'])
-
+		lines.append('  ℹ️  操作已完成，未观察到可归因的新增签到奖励')
+	if detail['usage_increase'] != 0:
+		lines.append(f'  📉 期间消耗: ${detail["usage_increase"]:.2f}')
+	if detail['balance_change'] != 0:
+		symbol = '+' if detail['balance_change'] > 0 else ''
+		lines.append(f'  📊 余额变化: {symbol}${detail["balance_change"]:.2f}')
 	return '\n'.join(lines)
 
 
@@ -264,18 +241,21 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	provider_config = app_config.get_provider(account.provider)
 	if not provider_config:
 		print(f'[FAILED] {account_name}: Provider "{account.provider}" not found in configuration')
-		return False, None
+		return False, None, None
 
-	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
+	print(f'[INFO] {account_name}: Using provider "{account.provider}"')
+
+	if getattr(provider_config, 'checkin_mode', 'legacy') == 'browser':
+		return await browser_check_in(account, provider_config, account_name)
 
 	user_cookies = parse_cookies(account.cookies)
 	if not user_cookies:
 		print(f'[FAILED] {account_name}: Invalid configuration format')
-		return False, None
+		return False, None, None
 
 	all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 	if not all_cookies:
-		return False, None
+		return False, None, None
 
 	client = httpx.Client(http2=True, timeout=30.0)
 
@@ -309,13 +289,21 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			user_info_after = get_user_info(client, headers, user_info_url)
 			return success, user_info_before, user_info_after
 		else:
-			print(f'[INFO] {account_name}: Check-in completed automatically (triggered by user info request)')
-			# 自动签到的情况，再次获取用户信息
 			user_info_after = get_user_info(client, headers, user_info_url)
-			return True, user_info_before, user_info_after
+			automatic_success = (
+				isinstance(user_info_before, dict)
+				and user_info_before.get('success') is True
+				and isinstance(user_info_after, dict)
+				and user_info_after.get('success') is True
+			)
+			if automatic_success:
+				print(f'[INFO] {account_name}: Legacy automatic provider user information verified')
+			else:
+				print(f'[FAILED] {account_name}: Automatic provider user information verification failed')
+			return automatic_success, user_info_before, user_info_after
 
 	except Exception as e:
-		print(f'[FAILED] {account_name}: Error occurred during check-in process - {str(e)[:50]}...')
+		print(f'[FAILED] {account_name}: Check-in process failed ({type(e).__name__})')
 		return False, None, None
 	finally:
 		client.close()
@@ -350,9 +338,6 @@ async def main():
 		account_key = f'account_{i + 1}'
 		try:
 			success, user_info_before, user_info_after = await check_in_account(account, i, app_config)
-			if success:
-				success_count += 1
-
 			should_notify_this_account = False
 
 			if not success:
@@ -380,6 +365,15 @@ async def main():
 
 					# 签到获得的额度 = 总额度增加量
 					check_in_reward = total_after - total_before
+					if 'checkin_status' in user_info_after:
+						# A recovered/already state is not proof of a new reward from this POST.
+						receipt_reward = user_info_after.get('reward')
+						check_in_reward = (
+							float(receipt_reward)
+							if user_info_after.get('checkin_status') == 'checked_in'
+							and valid_quota(receipt_reward, positive=True)
+							else 0
+						)
 
 					# 本次消耗 = 历史消耗增加量
 					usage_increase = after_used - before_used
@@ -393,7 +387,8 @@ async def main():
 						'before_used': before_used,
 						'after_quota': after_quota,
 						'after_used': after_used,
-						'check_in_reward': check_in_reward,  # 签到获得
+						'check_in_reward': check_in_reward,
+						'checkin_status': user_info_after.get('checkin_status'),  # 签到获得
 						'usage_increase': usage_increase,  # 本次消耗
 						'balance_change': balance_change,  # 余额变化
 						'success': success,
@@ -409,11 +404,15 @@ async def main():
 					account_result += f'\n{user_info_after.get("error", "Unknown error")}'
 				notification_content.append(account_result)
 
+			# Late processing exceptions must not count as successful accounts.
+			if success:
+				success_count += 1
+
 		except Exception as e:
 			account_name = account.get_display_name(i)
-			print(f'[FAILED] {account_name} processing exception: {e}')
+			print(f'[FAILED] {account_name} processing exception ({type(e).__name__})')
 			need_notify = True  # 异常也需要通知
-			notification_content.append(f'[FAIL] {account_name} exception: {str(e)[:50]}...')
+			notification_content.append(f'[FAIL] {account_name} processing exception ({type(e).__name__})')
 
 	# 检查余额变化
 	current_balance_hash = generate_balance_hash(current_balances) if current_balances else None
@@ -476,7 +475,7 @@ async def main():
 		print('[INFO] All accounts successful and no balance changes detected, notification skipped')
 
 	# 设置退出码
-	sys.exit(0 if success_count > 0 else 1)
+	sys.exit(0 if success_count == total_count else 1)
 
 
 def run_main():
@@ -487,7 +486,7 @@ def run_main():
 		print('\n[WARNING] Program interrupted by user')
 		sys.exit(1)
 	except Exception as e:
-		print(f'\n[FAILED] Error occurred during program execution: {e}')
+		print(f'\n[FAILED] Program execution failed ({type(e).__name__})')
 		sys.exit(1)
 
 

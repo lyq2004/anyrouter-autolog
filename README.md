@@ -1,5 +1,7 @@
 # Any Router 多账号自动签到
 
+> **2026-11-30 新版迁移：** AnyRouter 现在必须点击“个人资料 → 每日签到 → 立即签到”，登录不再自动签到。默认通道已改为用户名/密码建立新浏览器会话，严格核验 `/api/user/checkin`。请先阅读 [新版迁移与 Secret 配置](ANYROUTER_MIGRATION.md)；旧 Cookie/API User 教程仅适用于 legacy provider。
+
 [![GitHub Actions](https://github.com/millylee/anyrouter-check-in/workflows/PR%20Quality%20Checks/badge.svg)](https://github.com/millylee/anyrouter-check-in/actions)
 [![codecov](https://codecov.io/gh/millylee/anyrouter-check-in/branch/main/graph/badge.svg)](https://codecov.io/gh/millylee/anyrouter-check-in)
 [![pre-commit.ci status](https://results.pre-commit.ci/badge/github/millylee/anyrouter-check-in/main.svg)](https://results.pre-commit.ci/latest/github/millylee/anyrouter-check-in/main)
@@ -20,7 +22,7 @@
 - ✅ 多平台（兼容 NewAPI 与 OneAPI）
 - ✅ 单个/多账号自动签到
 - ✅ 多种机器人通知（可选）
-- ✅ 绕过 WAF 限制
+- ✅ 正常浏览器访问和严格签到状态验证（防护拦截时失败退出）
 
 ## 使用方法
 
@@ -28,7 +30,7 @@
 
 点击右上角的 "Fork" 按钮，将本仓库 fork 到你的账户。
 
-### 2. 获取账号信息
+### 2. 获取账号信息（新版先看迁移说明；以下为 legacy 教程）
 
 对于每个需要签到的账号，你需要获取：(可借助 [在线 Secrets 配置生成器](https://millylee.github.io/anyrouter-check-in/))
 
@@ -58,7 +60,7 @@
    - Name: `ANYROUTER_ACCOUNTS`
    - Value: 你的多账号配置数据
 
-### 4. 快速生成配置（推荐）
+### 4. legacy 配置工具（新版 AnyRouter 直接使用迁移说明的 JSON）
 
 项目提供了模板文件和转换脚本，可以快速生成 GitHub Secret 所需的单行 JSON：
 
@@ -82,37 +84,36 @@ python config/convert_cookie.py
 
 ```json
 [
-    {
-      "name": "anyrouter账号1",
-      "provider": "anyrouter.top",
-      "cookies": {
-        "session": "你的session值"
-      },
-      "api_user": "你的api_user值"
+  {
+    "name": "anyrouter账号1",
+    "provider": "anyrouter.top",
+    "cookies": {
+      "session": "你的session值"
     },
-    {
-      "name": "anyrouter账号2",
-      "provider": "anyrouter",
-      "cookies": {
-        "session": "你的session值"
-      },
-      "api_user": "你的api_user值"
+    "api_user": "你的api_user值"
+  },
+  {
+    "name": "anyrouter账号2",
+    "provider": "anyrouter",
+    "username": "你的用户名或邮箱",
+    "password": "你的登录密码"
+  },
+  {
+    "name": "agentrouter账号",
+    "provider": "agentrouter.org",
+    "cookies": {
+      "session": "你的session值"
     },
-    {
-      "name": "agentrouter账号",
-      "provider": "agentrouter.org",
-      "cookies": {
-        "session": "你的session值"
-      },
-      "api_user": "你的api_user值"
-    }
-  ]
+    "api_user": "你的api_user值"
+  }
+]
 ```
 
 **字段说明**：
 
-- `cookies` (必需)：用于身份验证的 cookies 数据
-- `api_user` (必需)：用于请求头的 new-api-user 参数
+- `username` / `password`：新版 AnyRouter 浏览器模式必需；仅放 GitHub Secret。
+- `cookies` (仅 legacy 必需)：用于旧平台身份验证的 cookies 数据
+- `api_user` (仅 legacy 必需)：用于旧平台请求头的 new-api-user 参数
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
 
@@ -158,29 +159,25 @@ python config/convert_cookie.py
 
 - 请确保每个账号的 cookies 和 API User 都是正确的
 - 可以在 Actions 页面查看详细的运行日志
-- 支持部分账号失败，只要有账号成功签到，整个任务就不会失败
+- 仍会继续处理其它账号，但任一账号失败会使 Action 非零退出，避免部分成功掩盖错误
 - 报 401 错误，请重新获取 cookies，理论 1 个月失效，但有 Bug，详见 [#6](https://github.com/millylee/anyrouter-check-in/issues/6)
 - 请求 200，但出现 Error 1040（08004）：Too many connections，官方数据库问题，目前已修复，但遇到几次了，详见 [#7](https://github.com/millylee/anyrouter-check-in/issues/7)
 
 ## 配置示例
 
-### 基础配置（向后兼容）
+### 新版 AnyRouter 基础配置
 
 假设你有两个账号需要签到，不指定 provider 时默认使用 anyrouter：
 
 ```json
 [
   {
-    "cookies": {
-      "session": "abc123session"
-    },
-    "api_user": "user123"
+    "username": "你的用户名或邮箱",
+    "password": "你的登录密码"
   },
   {
-    "cookies": {
-      "session": "xyz789session"
-    },
-    "api_user": "user456"
+    "username": "你的用户名或邮箱",
+    "password": "你的登录密码"
   }
 ]
 ```
@@ -194,10 +191,8 @@ python config/convert_cookie.py
   {
     "name": "AnyRouter 主账号",
     "provider": "anyrouter",
-    "cookies": {
-      "session": "abc123session"
-    },
-    "api_user": "user123"
+    "username": "你的用户名或邮箱",
+    "password": "你的登录密码"
   },
   {
     "name": "AgentRouter 备用",
@@ -376,7 +371,7 @@ uv run playwright install chromium
 
 # 创建 .env 文件并配置（注意：JSON 必须是单行格式）
 # 示例：
-# ANYROUTER_ACCOUNTS=[{"name":"账号1","cookies":{"session":"xxx"},"api_user":"12345"}]
+# ANYROUTER_ACCOUNTS=[{"name":"账号1","username":"你的用户名或邮箱","password":"你的登录密码"}]
 # PROVIDERS={"agentrouter":{"domain":"https://agentrouter.org"}}
 
 # 运行签到脚本

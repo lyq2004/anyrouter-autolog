@@ -1,8 +1,13 @@
 name: AnyRouter 自动签到
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    # 每天一次即可：新版每个账号都要真实登录，频繁登录会触发服务端 403 限流。
+    - cron: '0 1 * * *'
   workflow_dispatch:
+
+concurrency:
+  group: anyrouter-checkin
+  cancel-in-progress: false
 
 jobs:
   checkin:
@@ -36,7 +41,7 @@ jobs:
       if: steps.uv-cache.outputs.cache-hit != 'true'
       run: |
         echo "缓存未命中，开始安装项目依赖..."
-        uv sync
+        uv sync --locked --default-index https://pypi.org/simple
         echo "✅ 环境初始化完成"
 
     - name: 获取 Playwright 版本
@@ -69,6 +74,10 @@ jobs:
         restore-keys: |
           balance-hash-
 
+    - name: 合成协议回归（不读取 Secrets）
+      run: |
+        uv run --locked --default-index https://pypi.org/simple pytest -p no:cacheprovider -o addopts= -q tests/test_checkin_regressions.py tests/test_config_migration.py tests/test_browser_checkin.py tests/test_checkin_cli.py
+
     - name: 执行签到
       env:
         ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
@@ -91,7 +100,7 @@ jobs:
         BARK_KEY: ${{ secrets.BARK_KEY }}
         BARK_SERVER: ${{ secrets.BARK_SERVER }}
       run: |
-        uv run checkin.py
+        uv run --locked --default-index https://pypi.org/simple checkin.py
 
     - name: 执行结果
       if: always()
