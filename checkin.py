@@ -9,6 +9,8 @@ import json
 import os
 import sys
 from datetime import datetime
+from time import monotonic
+from urllib.parse import urlsplit
 
 import httpx
 from dotenv import load_dotenv
@@ -22,6 +24,8 @@ from utils.notify import notify
 load_dotenv()
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
+# Start-to-start spacing per origin; never retry blocked login submissions.
+BROWSER_LOGIN_INTERVAL_SECONDS = 60.0
 
 
 def load_balance_hash():
@@ -334,10 +338,30 @@ async def main():
 	need_notify = False  # 是否需要发送通知
 	balance_changed = False  # 余额是否有变化
 
+	login_started: dict[str, float] = {}
+	blocked_origins: set[str] = set()
 	for i, account in enumerate(accounts):
 		account_key = f'account_{i + 1}'
 		try:
-			success, user_info_before, user_info_after = await check_in_account(account, i, app_config)
+			provider = app_config.get_provider(account.provider)
+			origin = None
+			if provider is not None and provider.checkin_mode == 'browser':
+				parts = urlsplit(provider.domain)
+				origin = f'{parts.scheme.lower()}://{parts.hostname}:{parts.port or (443 if parts.scheme == "https" else 80)}'
+			if origin in blocked_origins:
+				print(f'[SKIPPED] {account.get_display_name(i)}: same-origin HTTP 403/429 block; no login submitted')
+				success, user_info_before, user_info_after = False, None, None
+			else:
+				if origin is not None:
+					if origin in login_started:
+						delay = max(0.0, BROWSER_LOGIN_INTERVAL_SECONDS - (monotonic() - login_started[origin]))
+						if delay:
+							print(f'[INFO] Waiting {delay:.0f}s before next same-origin browser login')
+							await asyncio.sleep(delay)
+					login_started[origin] = monotonic()
+				success, user_info_before, user_info_after = await check_in_account(account, i, app_config)
+				if origin is not None and user_info_after and user_info_after.get('failure_reason') == 'origin_blocked':
+					blocked_origins.add(origin)
 			should_notify_this_account = False
 
 			if not success:

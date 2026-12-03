@@ -130,3 +130,62 @@ def test_top_level_exception_is_sanitized(monkeypatch, isolated_main, capsys):
 		checkin.run_main()
 	assert error.value.code == 1
 	assert secret not in capsys.readouterr().out
+
+
+def install_browser_config(monkeypatch):
+	config = AppConfig(
+		providers={
+			'anyrouter': ProviderConfig(name='anyrouter', domain='https://synthetic.example', checkin_mode='browser')
+		}
+	)
+	monkeypatch.setattr(checkin.AppConfig, 'load_from_env', lambda: config)
+	monkeypatch.setattr(checkin, 'monotonic', lambda: 0.0)
+	sleep = AsyncMock()
+	monkeypatch.setattr(checkin.asyncio, 'sleep', sleep)
+	return config, sleep
+
+
+def test_same_origin_browser_accounts_are_paced(monkeypatch, isolated_main):
+	_, sleep = install_browser_config(monkeypatch)
+	code, attempts = run_main(monkeypatch, [(True, None, None)] * 3)
+	assert code == 0 and attempts.await_count == 3
+	assert [c.args for c in sleep.await_args_list] == [(60.0,), (60.0,)]
+
+
+def test_same_origin_spacing_uses_elapsed_monotonic_time(monkeypatch, isolated_main):
+	_, sleep = install_browser_config(monkeypatch)
+	monkeypatch.setattr(checkin, 'monotonic', MagicMock(side_effect=[0.0, 20.0, 60.0]))
+	code, _ = run_main(monkeypatch, [(True, None, None)] * 2)
+	assert code == 0
+	sleep.assert_awaited_once_with(40.0)
+
+
+def test_login_block_skips_remaining_origin_and_keeps_nonzero_exit(monkeypatch, isolated_main, capsys):
+	_, sleep = install_browser_config(monkeypatch)
+	block = (False, None, {'success': False, 'failure_reason': 'origin_blocked', 'error': 'HTTP 403'})
+	code, attempts = run_main(monkeypatch, [block, (True, None, None), (True, None, None)])
+	assert code == 1 and attempts.await_count == 1
+	sleep.assert_not_awaited()
+	assert capsys.readouterr().out.count('no login submitted') == 2
+
+
+@pytest.mark.parametrize('last_provider', ['anyrouter', 'alias'])
+def test_block_does_not_skip_other_provider_origins(monkeypatch, isolated_main, last_provider):
+	config, sleep = install_browser_config(monkeypatch)
+	config.providers['other'] = ProviderConfig(name='other', domain='https://other.example', checkin_mode='browser')
+	config.providers['alias'] = ProviderConfig(
+		name='alias', domain='https://synthetic.example:443', checkin_mode='browser'
+	)
+	accounts = [
+		AccountConfig(provider=p, username='synthetic', password='synthetic')
+		for p in ['anyrouter', 'other', last_provider]
+	]
+	monkeypatch.setattr(checkin, 'load_accounts_config', lambda: accounts)
+	attempts = AsyncMock(
+		side_effect=[(False, None, {'success': False, 'failure_reason': 'origin_blocked'}), (True, None, None)]
+	)
+	monkeypatch.setattr(checkin, 'check_in_account', attempts)
+	with pytest.raises(SystemExit) as error:
+		asyncio.run(checkin.main())
+	assert error.value.code == 1 and attempts.await_count == 2
+	sleep.assert_not_awaited()

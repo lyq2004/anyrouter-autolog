@@ -163,11 +163,12 @@ class Page:
 		self.post_error = None
 		self.fill_error = None
 		self.close = AsyncMock()
+		self.route = AsyncMock()
 
 	def emit(self, responses):
 		for response in responses:
 			for pending in list(self.pending):
-				if pending.predicate(response):
+				if pending.response is None and pending.predicate(response):
 					pending.response = response
 
 	def expect_response(self, predicate, **kwargs):
@@ -314,7 +315,10 @@ async def test_non_200_user_info_fails_before_click(provider, status):
 	batch = profile_batch()
 	batch[0].status = status
 	page = Page([batch])
-	assert await checkin.check_in_page(page, provider, 'Example account') == (False, None, None)
+	result = await checkin.check_in_page(page, provider, 'Example account')
+	assert result[0] is False
+	if status == 403:
+		assert result[2]['failure_reason'] == 'origin_blocked'
 	assert page.checkin_clicks == 0
 
 
@@ -377,7 +381,10 @@ async def test_invalid_post_receipt_is_not_success_or_retried(provider, payload)
 @run_async
 async def test_non_200_post_receipt_fails(provider, status):
 	page = Page([profile_batch()], Response('/api/user/checkin', receipt_payload(), 'POST', status))
-	assert await checkin.check_in_page(page, provider, 'Example account') == (False, None, None)
+	result = await checkin.check_in_page(page, provider, 'Example account')
+	assert result[0] is False
+	if status == 403:
+		assert result[2]['failure_reason'] == 'origin_blocked'
 	assert page.checkin_clicks == 1
 
 
@@ -395,7 +402,7 @@ async def test_unknown_post_gets_one_verification_and_never_claims_new_reward(pr
 async def test_unknown_post_unverified_status_fails_with_bounded_recovery(provider, recovery):
 	page = Page([profile_batch(), recovery])
 	assert await checkin.check_in_page(page, provider, 'Example account') == (False, None, None)
-	assert page.checkin_clicks == 1 and len(page.gotos) == 2
+	assert page.checkin_clicks == 1 and 2 <= len(page.gotos) <= 1 + checkin._VERIFY_ATTEMPTS
 
 
 @run_async
@@ -465,7 +472,7 @@ async def test_wrapper_fresh_visible_context_exact_form_and_cleanup(provider, ac
 	assert success is True and after['checkin_status'] == 'already_checked_in'
 	chromium.launch.assert_awaited_once_with(headless=False)
 	browser.new_context.assert_awaited_once_with(
-		locale='zh-CN', timezone_id='Asia/Shanghai', viewport={'width': 1280, 'height': 900}
+		locale='zh-CN', timezone_id='Asia/Shanghai', viewport={'width': 1280, 'height': 900}, service_workers='block'
 	)
 	assert page.fills == [('input[name="username"]', USERNAME), ('input[name="password"]', SECRET)]
 	assert page.login_clicks == 1 and page.checkin_clicks == 0
@@ -508,7 +515,11 @@ async def test_wrapper_failure_closes_resources_and_does_not_log_credentials(
 		page.login_responses[0].payload = {'success': False, 'message': 'invalid credentials'}
 	elif failure == 'new_page':
 		context.new_page.side_effect = RuntimeError(SECRET)
-	assert await checkin.browser_check_in(account, provider, 'Example account') == (False, None, None)
+	result = await checkin.browser_check_in(account, provider, 'Example account')
+	if failure in ('403', 'login_403'):
+		assert result == (False, None, {'success': False, 'failure_reason': 'origin_blocked', 'error': 'HTTP 403'})
+	else:
+		assert result == (False, None, None)
 	context.close.assert_awaited_once()
 	browser.close.assert_awaited_once()
 	assert page.checkin_clicks == 0
@@ -673,3 +684,156 @@ async def test_missing_dates_recalculate_clock_after_post(provider, monkeypatch)
 	page = Page([profile_batch(), final], post)
 	success, _, after = await checkin.check_in_page(page, provider, 'Example account')
 	assert success is True and after['checkin_date'] == '2026-12-01'
+
+
+@run_async
+async def test_initial_profile_timeout_is_retried_before_any_click(provider):
+	page = Page([TimeoutError(SECRET), profile_batch(True)])
+	success, _, _ = await checkin.check_in_page(page, provider, 'Synthetic')
+	assert success is True and page.checkin_clicks == 0 and len(page.gotos) == 2
+
+
+@pytest.mark.parametrize('transient', ['timeout', '503', 'stale'])
+@run_async
+async def test_post_verification_transient_read_does_not_abort_retry_loop(provider, transient):
+	read = profile_batch()
+	if transient == 'timeout':
+		read = checkin.PlaywrightTimeoutError(SECRET)
+	elif transient == '503':
+		read[0].status = 503
+	page = Page([profile_batch(), read, profile_batch(True)], Response('/api/user/checkin', receipt_payload(), 'POST'))
+	success, _, after = await checkin.check_in_page(page, provider, 'Synthetic')
+	assert success is True and after['reward'] == 25
+	assert page.checkin_clicks == 1 and len(page.gotos) == 3
+
+
+@pytest.mark.parametrize('status', [401, 403, 429])
+@run_async
+async def test_post_profile_auth_or_rate_limit_is_not_retried(provider, status, capsys):
+	read = profile_batch(True)
+	read[0].status = status
+	page = Page([profile_batch(), read, profile_batch(True)], Response('/api/user/checkin', receipt_payload(), 'POST'))
+	assert (await checkin.check_in_page(page, provider, 'Synthetic'))[0] is False
+	assert page.checkin_clicks == 1 and len(page.gotos) == 2
+	assert f'HTTP {status}' in capsys.readouterr().out
+
+
+@run_async
+async def test_stale_record_exhaustion_is_bounded_and_not_success(provider, capsys):
+	page = Page(
+		[profile_batch()] * (1 + checkin._VERIFY_ATTEMPTS), Response('/api/user/checkin', receipt_payload(), 'POST')
+	)
+	assert (await checkin.check_in_page(page, provider, 'Synthetic'))[0] is False
+	assert page.checkin_clicks == 1 and len(page.gotos) == 1 + checkin._VERIFY_ATTEMPTS
+	assert 'today record not visible' in capsys.readouterr().out
+
+
+@run_async
+async def test_timeout_exhaustion_does_not_leak_exception_or_click_again(provider, capsys):
+	page = Page(
+		[profile_batch()] + [TimeoutError(SECRET)] * checkin._VERIFY_ATTEMPTS,
+		Response('/api/user/checkin', receipt_payload(), 'POST'),
+	)
+	assert (await checkin.check_in_page(page, provider, 'Synthetic'))[0] is False
+	assert page.checkin_clicks == 1 and len(page.gotos) == 1 + checkin._VERIFY_ATTEMPTS
+	output = capsys.readouterr().out
+	assert 'read timeout' in output and SECRET not in output
+
+
+@run_async
+async def test_route_only_changes_same_origin_api_get_and_preserves_auth(provider):
+	page = Page()
+	await checkin._fresh_api_reads(page, provider)
+	pattern, handler = page.route.call_args.args
+	assert pattern == '**/*'
+	for url, method, changed in [
+		(DOMAIN + '/api/user/checkin', 'GET', True),
+		(DOMAIN + '/api/user/self', 'GET', True),
+		(DOMAIN + '/api/user/checkin', 'POST', False),
+		('https://other.example/api/user/self', 'GET', False),
+		(DOMAIN + '/api/user/selfish', 'GET', False),
+	]:
+		headers = {'authorization': 'synthetic-only', 'accept': 'application/json'}
+		route = SimpleNamespace(request=SimpleNamespace(url=url, method=method, headers=headers), continue_=AsyncMock())
+		await handler(route)
+		if changed:
+			route.continue_.assert_awaited_once_with(
+				headers={**headers, 'cache-control': 'no-cache', 'pragma': 'no-cache'}
+			)
+		else:
+			route.continue_.assert_awaited_once_with()
+		assert headers == {'authorization': 'synthetic-only', 'accept': 'application/json'}
+
+
+@run_async
+async def test_login_429_returns_sanitized_origin_block_marker(provider, account, monkeypatch):
+	page = Page()
+	page.login_responses[0].status = 429
+	install_engine(monkeypatch, page)
+	success, _, after = await checkin.browser_check_in(account, provider, 'Synthetic')
+	assert success is False and after['failure_reason'] == 'origin_blocked'
+	assert page.login_clicks == 1 and page.checkin_clicks == 0
+
+
+@pytest.mark.parametrize('endpoint', [0, 1])
+@run_async
+async def test_200_profile_body_timeout_is_retried(provider, endpoint):
+	read = profile_batch(True)
+	read[endpoint].payload = checkin.PlaywrightTimeoutError(SECRET)
+	page = Page([profile_batch(), read, profile_batch(True)], Response('/api/user/checkin', receipt_payload(), 'POST'))
+	success, _, _ = await checkin.check_in_page(page, provider, 'Synthetic')
+	assert success is True and page.checkin_clicks == 1 and len(page.gotos) == 3
+
+
+@run_async
+async def test_first_matching_error_response_cannot_be_overwritten_by_success(provider):
+	read = profile_batch(True)
+	read.insert(0, Response('/api/user/self', user_payload(), status=401))
+	page = Page([read])
+	assert (await checkin.check_in_page(page, provider, 'Synthetic'))[0] is False
+	assert page.checkin_clicks == 0 and len(page.gotos) == 1
+
+
+@run_async
+async def test_unknown_post_can_recover_delayed_record_without_new_reward(provider):
+	page = Page([profile_batch(), TimeoutError(SECRET), profile_batch(), profile_batch(True)])
+	success, _, after = await checkin.check_in_page(page, provider, 'Synthetic')
+	assert success is True and after['reward'] == 0 and after['checkin_status'] == 'already_checked_in'
+	assert page.checkin_clicks == 1 and len(page.gotos) == 4
+
+
+@run_async
+async def test_total_verification_budget_cancels_hanging_read(provider, monkeypatch, capsys):
+	page = Page([profile_batch()], Response('/api/user/checkin', receipt_payload(), 'POST'))
+	original = checkin._profile_state
+
+	async def read(*args):
+		if page.checkin_clicks:
+			await asyncio.Event().wait()
+		return await original(*args)
+
+	monkeypatch.setattr(checkin, '_profile_state', read)
+	monkeypatch.setattr(checkin, '_VERIFY_BUDGET', 0.02)
+	assert (await checkin.check_in_page(page, provider, 'Synthetic'))[0] is False
+	assert page.checkin_clicks == 1
+	assert 'read timeout' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('status', [403, 429])
+@run_async
+async def test_initial_profile_block_propagates_origin_marker(provider, status):
+	batch = profile_batch()
+	batch[0].status = status
+	page = Page([batch])
+	success, _, after = await checkin.check_in_page(page, provider, 'Synthetic')
+	assert success is False and after['failure_reason'] == 'origin_blocked'
+	assert len(page.gotos) == 1 and page.checkin_clicks == 0
+
+
+@run_async
+async def test_initial_true_flag_waits_for_coherent_today_record(provider):
+	read = profile_batch(True)
+	read[1].payload['data']['stats']['records'] = []
+	page = Page([read, profile_batch(True)])
+	assert (await checkin.check_in_page(page, provider, 'Synthetic'))[0] is True
+	assert page.checkin_clicks == 0 and len(page.gotos) == 2
